@@ -1236,12 +1236,9 @@ async def poll_inbound(s):
 
 
 async def worker():
-    tick = 0
     while True:
         try:
             s = settings()
-            if tick % 6 == 0:
-                await poll_inbound(s)
             schedule_followups(s)
             await process_queue(s)
         except asyncio.CancelledError:
@@ -1249,8 +1246,20 @@ async def worker():
         except Exception as e:
             with db() as c:
                 kv_set(c, 'channel_errors', {'worker': f'Erro interno no envio: {type(e).__name__}'})
-        tick += 1
         await asyncio.sleep(5)
+
+
+async def inbox_watcher():
+    """Busca respostas num laço próprio: com muitos leads a busca leva minutos e não pode segurar a fila de envio."""
+    while True:
+        try:
+            await poll_inbound(settings())
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            with db() as c:
+                kv_set(c, 'channel_errors', {'worker': f'Erro interno ao buscar respostas: {type(e).__name__}'})
+        await asyncio.sleep(30)
 
 
 @asynccontextmanager
@@ -1262,6 +1271,7 @@ async def lifespan(app):
     CNPJ_STOP.clear()
     if WORKER:
         app.state.tasks.add(asyncio.create_task(worker()))
+        app.state.tasks.add(asyncio.create_task(inbox_watcher()))
         app.state.tasks.add(asyncio.create_task(enricher()))
         app.state.tasks.add(asyncio.create_task(cnpj_updater()))
     yield
