@@ -794,7 +794,7 @@ def auto_dispatch(s):
     if not s.get('auto_dispatch') or not s.get('auto_since') or not evolution_ready(s):
         return 0
     with db() as c:
-        ready = c.execute("""SELECT * FROM leads WHERE (place_id IS NOT NULL OR COALESCE(cnpj,'')!='') AND tem_whatsapp=1 AND outreach='Não contatado' AND draft!='' AND draft IS NOT NULL
+        ready = c.execute("""SELECT * FROM leads WHERE (place_id IS NOT NULL OR COALESCE(cnpj,'')!='') AND tem_whatsapp=1 AND outreach='Não contatado' AND stage!='Perdido' AND draft!='' AND draft IS NOT NULL
             AND created>=? ORDER BY id""", (s['auto_since'],)).fetchall()
         for lead in ready:
             other = first_message_sent(c, lead, 'whatsapp', include_pending=True)
@@ -1111,7 +1111,7 @@ def followup_taken(c, lead, s):
 
 def schedule_followups(s):
     with db() as c:
-        due = c.execute("SELECT * FROM leads WHERE outreach='Aguardando' AND next_followup IS NOT NULL AND next_followup<=?", (now(),)).fetchall()
+        due = c.execute("SELECT * FROM leads WHERE outreach='Aguardando' AND stage!='Perdido' AND next_followup IS NOT NULL AND next_followup<=?", (now(),)).fetchall()
         for lead in due:
             if lead['attempts'] >= s['followup_max'] or not lead['channel']:
                 c.execute("UPDATE leads SET outreach='Sem resposta', next_followup=NULL, last_activity=? WHERE id=?", (now(), lead['id']))
@@ -1158,6 +1158,10 @@ async def process_queue(s):
         lead = c.execute('SELECT * FROM leads WHERE id=?', (message['lead_id'],)).fetchone()
         if lead['outreach'] == 'Recusou':
             cancel_queue(c, lead['id'], 'A empresa recusou o contato.')
+            return
+        if lead['stage'] == 'Perdido':
+            cancel_queue(c, lead['id'], 'Empresa marcada como Perdido: não recebe mensagens.')
+            events.publish('queue')
             return
         if message['kind'] == 'followup':
             twin = c.execute(f'''SELECT l.name FROM messages m JOIN leads l ON l.id=m.lead_id WHERE l.{'phone' if message['channel'] == 'whatsapp' else 'email'}=?
@@ -1236,12 +1240,9 @@ async def poll_inbound(s):
 
 
 async def worker():
-    tick = 0
     while True:
         try:
             s = settings()
-            if tick % 6 == 0:
-                await poll_inbound(s)
             schedule_followups(s)
             await process_queue(s)
         except asyncio.CancelledError:
@@ -1249,8 +1250,20 @@ async def worker():
         except Exception as e:
             with db() as c:
                 kv_set(c, 'channel_errors', {'worker': f'Erro interno no envio: {type(e).__name__}'})
-        tick += 1
         await asyncio.sleep(5)
+
+
+async def inbox_watcher():
+    """Busca respostas num laço próprio: com muitos leads a busca leva minutos e não pode segurar a fila de envio."""
+    while True:
+        try:
+            await poll_inbound(settings())
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            with db() as c:
+                kv_set(c, 'channel_errors', {'worker': f'Erro interno ao buscar respostas: {type(e).__name__}'})
+        await asyncio.sleep(30)
 
 
 @asynccontextmanager
@@ -1262,6 +1275,7 @@ async def lifespan(app):
     CNPJ_STOP.clear()
     if WORKER:
         app.state.tasks.add(asyncio.create_task(worker()))
+        app.state.tasks.add(asyncio.create_task(inbox_watcher()))
         app.state.tasks.add(asyncio.create_task(enricher()))
         app.state.tasks.add(asyncio.create_task(cnpj_updater()))
     yield
@@ -1597,7 +1611,7 @@ def dispatch(body: Dispatch, request: Request):
         for lead_id in dict.fromkeys(body.lead_ids):
             lead = c.execute('SELECT * FROM leads WHERE id=?', (lead_id,)).fetchone()
             text = (render(body.template, lead) if body.template.strip() else lead['draft'] or '').strip() if lead else ''
-            if not lead or not lead[field] or lead['outreach'] not in ('Não contatado', 'Falha no envio') or not text or (body.channel == 'whatsapp' and not lead['tem_whatsapp']):
+            if not lead or not lead[field] or lead['outreach'] not in ('Não contatado', 'Falha no envio') or lead['stage'] == 'Perdido' or not text or (body.channel == 'whatsapp' and not lead['tem_whatsapp']):
                 skipped += 1
                 continue
             other = first_message_sent(c, lead, body.channel, include_pending=True)
