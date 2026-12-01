@@ -174,3 +174,19 @@ def test_same_number_in_two_leads_gets_only_one_followup(client):
     module.schedule_followups(s)
     with module.db() as c:
         assert c.execute("SELECT COUNT(*) FROM messages WHERE kind='followup'").fetchone()[0] == 1
+
+
+def test_lost_lead_never_gets_messages(client):
+    seed([{'cnpj': '30000000000101', 'nome': 'CLINICA X', 'abertura': days_ago(10), 'phone': '5587999201114', 'cnae': '1091102'}])
+    client.post('/api/cnpj/buscar', json={'meses': 3}, headers=HEADERS)
+    with module.db() as c:
+        lead = c.execute('SELECT * FROM leads').fetchone()
+        c.execute("UPDATE leads SET stage='Perdido', draft='Oi' WHERE id=?", (lead['id'],))
+        c.execute("INSERT INTO messages (lead_id,direction,channel,kind,body,status) VALUES (?,'out','whatsapp','inicial','Oi','na fila')", (lead['id'],))
+        c.execute("UPDATE leads SET outreach='Aguardando', next_followup='2000-01-01 00:00:00' WHERE id=?", (lead['id'],))
+    s = module.settings() | {'send_hour_start': 0, 'send_hour_end': 24}
+    module.schedule_followups(s)
+    module.asyncio.run(module.process_queue(s))
+    with module.db() as c:
+        statuses = [r['status'] for r in c.execute('SELECT status FROM messages')]
+    assert statuses == ['cancelado']
